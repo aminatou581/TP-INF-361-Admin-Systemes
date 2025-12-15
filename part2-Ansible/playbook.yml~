@@ -1,0 +1,314 @@
+---
+- name: TP INF 361 - Création automatisée des utilisateurs
+  hosts: tp_vm
+  become: yes
+  
+  # Charger les variables depuis le fichier séparé
+  vars_files:
+    - vars/users.yml
+  
+  vars:
+    # Calculer la limite RAM en MB (20% de la RAM totale)
+    ram_limit_mb: "{{ (ansible_memtotal_mb * ram_limit_percent / 100) | int }}"
+    
+    # Calculer le quota en blocs (1K blocks) - 15 Go
+    disk_quota_blocks: "{{ disk_quota_gb * 1024 * 1024 }}"
+  
+  tasks:
+    # 0. Afficher les informations de démarrage
+    - name: "Afficher les informations de configuration"
+      debug:
+        msg:
+          - " Configuration détectée"
+          - "Hôte: {{ ansible_hostname }}"
+          - "IP: {{ ansible_default_ipv4.address }}"
+          - "Utilisateurs à créer: {{ users | length }}"
+          - "Groupe: {{ group_name }}"
+          - "Quota: {{ disk_quota_gb }} Go"
+          - "Limite RAM: {{ ram_limit_percent }}% ({{ ram_limit_mb }} MB)"
+
+    # 1. Mettre à jour le système
+    - name: "Mettre à jour les paquets système"
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    # 2. Installer les prérequis
+    - name: "Installer les dépendances nécessaires"
+      apt:
+        name:
+          - python3
+          - python3-pip
+          - openssl
+          - quota
+          - mailutils
+          - postfix
+          - libpam-modules
+        state: present
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+
+    # 3. Créer le groupe principal
+    - name: "Créer le groupe {{ group_name }}"
+      group:
+        name: "{{ group_name }}"
+        state: present
+
+    # 4. Créer les utilisateurs avec toutes les informations
+    - name: "Créer les comptes utilisateurs"
+      user:
+        name: "{{ item.username }}"
+        comment: "{{ item.full_name }}, Tel: {{ item.phone }}, Email: {{ item.email }}"
+        shell: "{{ item.shell | default('/bin/bash') }}"
+        groups: "{{ item.groups | default(['students-inf-361', 'sudo']) | join(',') }}"
+        append: yes
+        password: "{{ item.password | password_hash('sha512') }}"
+        create_home: yes
+        home: "/home/{{ item.username }}"
+        system: no
+        uid: "{{ 2000 + loop.index }}"  # UID automatique à partir de 2001
+      loop: "{{ users }}"
+      register: user_creation
+      tags: users
+
+    # 5. Forcer changement de mot de passe à la première connexion
+    - name: "Forcer changement de mot de passe"
+      shell: "chage -d 0 {{ item.username }}"
+      loop: "{{ users }}"
+      tags: users
+
+    # 6. Restreindre la commande 'su' pour le groupe
+    - name: "Configurer restriction de 'su' pour {{ group_name }}"
+      block:
+        - name: "Vérifier si PAM est installé"
+          package:
+            name: libpam-modules
+            state: present
+          when: ansible_os_family == "Debian"
+        
+        - name: "Ajouter la restriction dans /etc/pam.d/su"
+          lineinfile:
+            path: /etc/pam.d/su
+            line: "auth required pam_succeed_if.so user ingroup {{ group_name }}"
+            insertafter: '^#%PAM-1.0'
+            state: present
+          notify: restart ssh
+      tags: security
+
+    # 7. Configurer le système de quotas
+    - name: "Configurer les quotas sur /home"
+      block:
+        - name: "Vérifier si /home est une partition séparée"
+          stat:
+            path: /home
+          register: home_stat
+        
+        - name: "Activer les quotas sur la partition"
+          mount:
+            path: "{{ home_stat.stat.islnk and home_stat.stat.lnk_target or '/home' }}"
+            src: "{{ ansible_mounts | selectattr('mount', 'equalto', '/home') | map(attribute='device') | first }}"
+            fstype: "{{ ansible_mounts | selectattr('mount', 'equalto', '/home') | map(attribute='fstype') | first }}"
+            opts: "usrquota,grpquota"
+            state: present
+          when: home_stat.stat.exists
+        
+        - name: "Initialiser les quotas"
+          shell: |
+            quotacheck -cug /home
+            quotaon /home
+          args:
+            executable: /bin/bash
+      tags: quota
+
+    # 8. Appliquer les quotas aux utilisateurs
+    - name: "Appliquer quota de {{ disk_quota_gb }} Go"
+      shell: |
+        setquota -u {{ item.username }} {{ disk_quota_blocks }} {{ disk_quota_blocks }} 0 0 /home
+      loop: "{{ users }}"
+      when: "'setquota' in ansible_facts.packages"
+      tags: quota
+
+    # 9. Configurer les limites de mémoire
+    - name: "Configurer limite RAM ({{ ram_limit_percent }}%)"
+      block:
+        - name: "Créer le fichier de configuration systemd"
+          copy:
+            dest: "/etc/systemd/system/user-{{ 2000 + loop.index }}.slice"
+            content: |
+              [Slice]
+              MemoryHigh={{ ram_limit_percent }}%
+              MemoryMax={{ ram_limit_percent + 5 }}%
+            owner: root
+            group: root
+            mode: '0644'
+          loop: "{{ users }}"
+          loop_control:
+            index_var: loop_index
+        
+        - name: "Recharger systemd"
+          systemd:
+            daemon_reload: yes
+        
+        - name: "Alternative: utiliser /etc/security/limits.conf"
+          lineinfile:
+            path: /etc/security/limits.conf
+            line: "{{ item.username }} hard as {{ ram_limit_mb // 2 }}"
+            state: present
+          loop: "{{ users }}"
+          when: ansible_service_mgr != 'systemd'
+      tags: memory
+
+    # 10. Créer les fichiers de bienvenue
+    - name: "Créer le fichier WELCOME.txt"
+      copy:
+        dest: "/home/{{ item.username }}/WELCOME.txt"
+        content: |
+          ===============================================
+           BIENVENUE {{ item.full_name | upper }} 🎓
+          ===============================================
+          
+           INFORMATIONS DE COMPTE
+          -------------------------
+          • Utilisateur : {{ item.username }}
+          • Serveur     : {{ ansible_hostname }} ({{ ansible_default_ipv4.address }})
+          • Date création : {{ ansible_date_time.date }}
+          • Shell : {{ item.shell | default('/bin/bash') }}
+          
+           SÉCURITÉ
+          -----------
+          • Mot de passe initial : {{ item.password }}
+          • CHANGEZ-LE dès votre première connexion !
+          • Commande 'su' désactivée pour votre sécurité
+          
+           RESSOURCES ALLOUÉES
+          ----------------------
+          • Quota disque : {{ disk_quota_gb }} Go
+          • Limite RAM : {{ ram_limit_percent }}%
+          • Groupes : {{ item.groups | default(['students-inf-361', 'sudo']) | join(', ') }}
+          
+           CONNEXION SSH
+          ----------------
+          ssh {{ item.username }}@{{ ansible_default_ipv4.address }}
+          
+          CONTACT
+          ----------
+          En cas de problème, contactez l'administrateur.
+          
+          ===============================================
+          TP INF 361 - Administration Systèmes et Réseaux
+          ===============================================
+        owner: "{{ item.username }}"
+        group: "{{ item.username }}"
+        mode: '0644'
+      loop: "{{ users }}"
+      tags: welcome
+
+    # 11. Configurer l'affichage automatique
+    - name: "Configurer .bashrc pour afficher WELCOME.txt"
+      blockinfile:
+        path: "/home/{{ item.username }}/.bashrc"
+        block: |
+          # === Message de bienvenue TP INF 361 ===
+          if [ -f "$HOME/WELCOME.txt" ]; then
+            echo ""
+            cat "$HOME/WELCOME.txt"
+            echo ""
+          fi
+          # ======================================
+        owner: "{{ item.username }}"
+        group: "{{ item.username }}"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - TP INF 361"
+      loop: "{{ users }}"
+      tags: welcome
+
+    # 12. Envoyer les emails de notification (optionnel)
+    - name: "Envoyer emails de création de compte"
+      mail:
+        to: "{{ item.email }}"
+        subject: "[INF 361] Votre compte {{ item.username }} est activé"
+        body: |
+          Bonjour {{ item.full_name }},
+          
+          Félicitations ! Votre compte pour le TP d'Administration Systèmes a été créé avec succès.
+          
+          INFORMATIONS DE CONNEXION
+          ----------------------------
+          Serveur : {{ ansible_hostname }}
+          Adresse IP : {{ ansible_default_ipv4.address }}
+          Port SSH : {{ ssh_port }}
+          Utilisateur : {{ item.username }}
+          Mot de passe initial : {{ item.password }}
+          
+           COMMENT SE CONNECTER
+          -----------------------
+          Sous Linux/Mac :
+          ssh {{ item.username }}@{{ ansible_default_ipv4.address }}
+          
+          Sous Windows :
+          Utilisez PuTTY ou l'option SSH de Windows Terminal
+          
+           SÉCURITÉ IMPORTANTE
+          -----------------------
+          1. CHANGEZ VOTRE MOT DE PASSE immédiatement après la première connexion
+          2. Pour plus de sécurité, utilisez une clé SSH :
+             ssh-copy-id {{ item.username }}@{{ ansible_default_ipv4.address }}
+          3. La commande 'su' est désactivée pour votre groupe
+          
+           LIMITES SYSTÈME
+          ------------------
+          • Quota disque : {{ disk_quota_gb }} Go
+          • Limite mémoire : {{ ram_limit_percent }}% de la RAM
+          
+           SUPPORT
+          ----------
+          Pour toute question, contactez votre administrateur système.
+          
+          Cordialement,
+          L'équipe pédagogique INF 361
+          Université de Yaoundé I
+      loop: "{{ users }}"
+      when: 
+        - item.email is defined
+        - item.email != ""
+        - false  # Changez à true pour activer les emails
+      tags: email
+
+    # 13. Vérifier la création des utilisateurs
+    - name: "Vérifier la création des utilisateurs"
+      shell: "id {{ item.username }} && echo 'OK' || echo 'NOK'"
+      loop: "{{ users }}"
+      register: user_check
+      changed_when: false
+      tags: verify
+
+    # 14. Générer un rapport final
+    - name: "Afficher le rapport final"
+      debug:
+        msg:
+          - " CRÉATION TERMINÉE AVEC SUCCÈS"
+          - "================================="
+          - "Groupe créé: {{ group_name }}"
+          - "Nombre d'utilisateurs: {{ users | length }}"
+          - "Quota configuré: {{ disk_quota_gb }} Go par utilisateur"
+          - "Limite RAM: {{ ram_limit_percent }}%"
+          - "SSH Port: {{ ssh_port }}"
+          - ""
+          - " LISTE DES UTILISATEURS CRÉÉS:"
+          - "{% for user in users %}- {{ user.username }} ({{ user.full_name }}){% endfor %}"
+          - ""
+          - " POUR TESTER:"
+          - "ssh {{ users[0].username }}@{{ ansible_default_ipv4.address }}"
+          - "Mot de passe: {{ users[0].password }}"
+          - ""
+          - " FICHIERS CRÉÉS:"
+          - "- /home/*/WELCOME.txt (message de bienvenue)"
+          - "- /home/*/.bashrc (configuré)"
+          - "- /etc/pam.d/su (restriction configurée)"
+
+  handlers:
+    - name: restart ssh
+      service:
+        name: ssh
+        state: restarted
+      when: ansible_os_family == "Debian"

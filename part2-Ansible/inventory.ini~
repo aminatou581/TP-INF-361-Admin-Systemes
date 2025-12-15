@@ -1,0 +1,22 @@
+# ============================================
+# INVENTAIRE POUR VM UBUNTU SERVER - TP INF 361
+# ============================================
+
+# Votre machine virtuelle Ubuntu Server
+[tp_vm]
+192.168.56.101  # Remplacez par l'IP de VOTRE VM
+
+# Variables de connexion
+[tp_vm:vars]
+ansible_user=ubuntu                    # Utilisateur sur la VM
+ansible_python_interpreter=/usr/bin/python3
+ansible_ssh_private_key_file=~/.ssh/id_rsa  # Votre clé privée
+ansible_become=yes                     # Activer sudo
+ansible_become_method=sudo
+ansible_become_user=root
+
+# Variables du TP (peuvent être surchargées)
+tp_group_name=students-inf-361
+ssh_port=22
+disk_quota_gb=15
+ram_limit_percent=20

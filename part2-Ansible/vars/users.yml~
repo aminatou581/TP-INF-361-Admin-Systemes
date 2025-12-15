@@ -1,0 +1,28 @@
+users:
+  - username: "paul"
+    password: "Pa$$w0rd123"
+    full_name: "Paul Dupont"
+    phone: "0123456789"
+    email: "paul.dupont@email.com"
+    shell: "/bin/bash"
+  
+  - username: "alice"
+    password: "Alice2024!"
+    full_name: "Alice Martin"
+    phone: "0987654321"
+    email: "alice.martin@email.com"
+    shell: "/bin/zsh"
+  
+  - username: "kevin"
+    password: "K3v!nSecure"
+    full_name: "Kevin Durand"
+    phone: "0654321890"
+    email: "kevin.durand@email.com"
+    shell: "/bin/bash"
+  
+  - username: "amina"
+    password: "Amina_2024"
+    full_name: "Amina Said"
+    phone: "0789123456"
+    email: "amina.said@email.com"
+    shell: "/bin/bash"

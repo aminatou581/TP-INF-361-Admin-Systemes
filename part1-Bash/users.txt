@@ -1,0 +1,5 @@
+alice;pass123;Alice MOK;699112233;alice@mail.com;/bin/zsh
+kevin;linux2025;Kevin BOB;650334455;kevin@mail.com;/bin/bash
+amina;am1234;amina MALIK;654215873;amina@mail.com;/bin/csh
+paul;Pa$$w0rd123;Paul Dupont;640456789;paul.dupont@email.com;/bin/bash
+
